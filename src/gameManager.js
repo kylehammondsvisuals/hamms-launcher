@@ -17,7 +17,9 @@ const crypto = require('crypto');
 const http = require('http');
 const https = require('https');
 const { spawn } = require('child_process');
-const extract = require('extract-zip');
+const yauzl = require('yauzl');
+const { Transform } = require('stream');
+const { pipeline } = require('stream/promises');
 
 class GameManager {
   constructor({ dataDir, catalogUrl, bundledDir = null, launcherVersion = '0.0.0', localAppData = null, appData = null, pcSpecs = null }) {
@@ -236,16 +238,18 @@ class GameManager {
         }
       }
 
-      onProgress({ phase: 'extract', percent: null });
+      const installing = (done, total) => onProgress({ phase: 'extract', label: 'Installing', percent: total ? Math.min(100, Math.floor((done / total) * 100)) : 0, done, total });
+      installing(0, 0);
       await fsp.rm(stageDir, { recursive: true, force: true });
       // Builds can be a .zip of the export folder, or a single .exe (Godot with the .pck embedded).
       if (fileKind(zipPath) === 'exe') {
         await fsp.mkdir(stageDir, { recursive: true });
         const exeName = path.basename(build.executable || game.executable || `${id}.exe`);
-        await fsp.copyFile(zipPath, path.join(stageDir, exeName));
+        await copyWithProgress(zipPath, path.join(stageDir, exeName), ac.signal, installing);
       } else {
-        await extract(zipPath, { dir: stageDir });
+        await extractZip(zipPath, stageDir, ac.signal, installing);
       }
+      onProgress({ phase: 'extract', label: 'Finishing up', percent: 100 });
 
       let exeRel = build.executable || game.executable;
       if (!exeRel || !fs.existsSync(path.join(stageDir, exeRel))) {
@@ -591,13 +595,20 @@ async function downloadParts(build, zipPath, partBase, signal, onProgress) {
     tell(0);
     files.push(file);
   }
-  onProgress({ phase: 'extract', percent: null });
+  // Joining the pieces back into one zip gets its own moving bar ("Preparing files").
+  const joinTotal = files.reduce((n, f) => n + fs.statSync(f).size, 0);
+  let joined = 0, lastTick = 0;
+  const joining = () => onProgress({ phase: 'extract', label: 'Preparing files', percent: joinTotal ? Math.min(100, Math.floor((joined / joinTotal) * 100)) : 0, done: joined, total: joinTotal });
+  joining();
   const out = fs.createWriteStream(zipPath);
   try {
     for (const f of files) {
       for await (const chunk of fs.createReadStream(f, { highWaterMark: 4 << 20 })) {
         if (signal?.aborted) throw new Error('cancelled');
         if (!out.write(chunk)) await new Promise((r) => out.once('drain', r));
+        joined += chunk.length;
+        const now = Date.now();
+        if (now - lastTick > 150) { lastTick = now; joining(); }
       }
       // each piece goes as soon as it is in the zip, so the download never needs double the space
       await fsp.rm(`${f}.ok`, { force: true }).catch(() => {});
@@ -606,6 +617,72 @@ async function downloadParts(build, zipPath, partBase, signal, onProgress) {
   } finally {
     await new Promise((r) => out.end(r));
   }
+}
+
+// Copies one file and reports bytes copied (used for single-.exe builds).
+async function copyWithProgress(src, dest, signal, onProgress) {
+  const total = fs.statSync(src).size;
+  let done = 0, lastTick = 0;
+  const out = fs.createWriteStream(dest);
+  try {
+    for await (const chunk of fs.createReadStream(src, { highWaterMark: 4 << 20 })) {
+      if (signal?.aborted) throw new Error('cancelled');
+      if (!out.write(chunk)) await new Promise((r) => out.once('drain', r));
+      done += chunk.length;
+      const now = Date.now();
+      if (now - lastTick > 150) { lastTick = now; onProgress(done, total); }
+    }
+  } finally {
+    await new Promise((r) => out.end(r));
+  }
+  onProgress(total, total);
+}
+
+// Unzips with a real progress bar: adds up the size of every file in the zip first,
+// then counts bytes as they are written, so the Install bar moves the whole way
+// (even across one huge .pck) instead of sitting empty and jumping to 100.
+function extractZip(zipPath, destDir, signal, onProgress) {
+  const root = path.resolve(destDir);
+  return new Promise((resolve, reject) => {
+    yauzl.open(zipPath, { lazyEntries: true, autoClose: false }, (err, zip) => {
+      if (err) return reject(err);
+      const entries = [];
+      let failed = false;
+      const fail = (e) => { if (failed) return; failed = true; try { zip.close(); } catch {} reject(e); };
+      zip.on('error', fail);
+      zip.on('entry', (e) => { entries.push(e); zip.readEntry(); });
+      zip.on('end', async () => {
+        try {
+          const total = entries.reduce((n, e) => n + (/\/$/.test(e.fileName) ? 0 : e.uncompressedSize), 0);
+          let done = 0, lastTick = 0;
+          onProgress(0, total);
+          await fsp.mkdir(root, { recursive: true });
+          for (const e of entries) {
+            if (signal?.aborted) throw new Error('cancelled');
+            const target = path.resolve(root, e.fileName);
+            if (target !== root && !target.startsWith(root + path.sep)) throw new Error(`Bad path in download: ${e.fileName}`);
+            if (/\/$/.test(e.fileName)) { await fsp.mkdir(target, { recursive: true }); continue; }
+            await fsp.mkdir(path.dirname(target), { recursive: true });
+            const rs = await new Promise((res, rej) => zip.openReadStream(e, (er, s) => (er ? rej(er) : res(s))));
+            const counter = new Transform({
+              transform(chunk, _enc, cb) {
+                if (signal?.aborted) return cb(new Error('cancelled'));
+                done += chunk.length;
+                const now = Date.now();
+                if (now - lastTick > 150) { lastTick = now; onProgress(done, total); }
+                cb(null, chunk);
+              },
+            });
+            await pipeline(rs, counter, fs.createWriteStream(target));
+          }
+          onProgress(total, total);
+          zip.close();
+          resolve();
+        } catch (e) { fail(e); }
+      });
+      zip.readEntry();
+    });
+  });
 }
 
 module.exports = { GameManager, compareVersions, normalizeCatalog };

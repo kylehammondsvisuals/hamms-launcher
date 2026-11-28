@@ -35,7 +35,7 @@ const buildLabel = (b) => (b === 'lite' ? 'Low Spec' : 'High');
 function statusLine(g) {
   const p = state.progress[g.id];
   if (p?.phase === 'download') return p.percent != null ? `Downloading ${p.percent}%` : 'Downloading…';
-  if (p?.phase === 'extract') return 'Installing…';
+  if (p?.phase === 'extract') return `${p.label || 'Installing'} ${p.percent ?? 0}%`;
   if (p?.phase === 'prepare') return p.label || 'Optimizing shaders';
   if (g.status === 'coming-soon') return 'Coming soon';
   if (state.launcherUpdateReady || g.launcherTooOld) return 'Restart launcher to play';
@@ -54,11 +54,12 @@ function statusLine(g) {
 function actionButton(g, { compact = false } = {}) {
   const p = state.progress[g.id];
   if (p && ['download', 'extract', 'prepare'].includes(p.phase)) {
-    const label = p.phase === 'download' ? (g.installedVersion ? 'Updating' : 'Downloading') : p.phase === 'extract' ? 'Installing' : (p.label || 'Optimizing shaders');
-    const right = p.phase === 'download' && p.total ? `${fmtBytes(p.done)} / ${fmtBytes(p.total)}` : '';
-    const indet = p.percent == null || p.phase !== 'download';
+    const label = p.phase === 'download' ? (g.installedVersion ? 'Updating' : 'Downloading') : p.phase === 'extract' ? (p.label || 'Installing') : (p.label || 'Optimizing shaders');
+    const counted = p.phase === 'download' || p.phase === 'extract';
+    const right = counted && p.total ? `${fmtBytes(p.done)} / ${fmtBytes(p.total)}` : '';
+    const indet = p.percent == null || !counted;
     return `<div class="progress">
-        <div class="progress-top"><b>${esc(label)}${p.phase === 'download' && p.percent != null ? ` ${p.percent}%` : '…'}</b><span>${esc(right)}</span></div>
+        <div class="progress-top"><b>${esc(label)}${counted && p.percent != null ? ` ${p.percent}%` : '…'}</b><span>${esc(right)}</span></div>
         <div class="bar ${indet ? 'indeterminate' : ''}"><div style="width:${p.percent || 0}%"></div></div>
       </div>
       ${p.phase === 'download' && !compact ? '<button class="btn ghost small" data-act="cancel" style="margin-top:10px;width:100%">Cancel</button>' : ''}`;
@@ -369,7 +370,7 @@ function renderChrome() {
   if (active) {
     const [id, p] = active; const g = game(id);
     chip.classList.remove('hidden');
-    chip.innerHTML = `<span>${esc(g?.title || '')}</span><span class="mini-bar"><i style="width:${p.percent || 0}%"></i></span><b>${p.phase === 'extract' ? 'Installing' : (p.percent ?? 0) + '%'}</b>`;
+    chip.innerHTML = `<span>${esc(g?.title || '')}</span><span class="mini-bar"><i style="width:${p.percent || 0}%"></i></span><b>${p.phase === 'extract' ? `${esc(p.label || 'Installing')} ${p.percent ?? 0}%` : (p.percent ?? 0) + '%'}</b>`;
   } else chip.classList.add('hidden');
 }
 const shortGpu = (s) => String(s || 'Unknown graphics').replace(/^(NVIDIA|AMD|Intel\(R\))\s+/i, '').replace(/\(R\)|\(TM\)/g, '').trim().slice(0, 28);
