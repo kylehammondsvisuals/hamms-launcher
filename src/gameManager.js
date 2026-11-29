@@ -18,6 +18,8 @@ const http = require('http');
 const https = require('https');
 const { spawn } = require('child_process');
 const yauzl = require('yauzl');
+const zlib = require('zlib');
+const { chunkFile, listFiles } = require('./delta');
 const { Transform } = require('stream');
 const { pipeline } = require('stream/promises');
 
@@ -221,8 +223,17 @@ class GameManager {
     const finalDir = path.join(this.gamesDir, id);
     const oldDir = path.join(this.gamesDir, `.${id}-old`);
 
+    let manifest = null;
     try {
       onProgress({ phase: 'download', percent: 0, total: build.size || 0 });
+      if (build.delta && build.delta.manifestUrl) {
+        // New-style release: only download the chunks this PC doesn't already have.
+        manifest = await installDelta({
+          manifestUrl: build.delta.manifestUrl, finalDir, stageDir,
+          savedManifest: this.savedManifestPath(id), installed: this.getInstalled()[id],
+          cacheDir: path.join(this.tmpDir, `${id}-${buildId}-chunks`), signal: ac.signal, onProgress,
+        });
+      } else {
       if (await completeDownload(build, zipPath)) {
         // The whole download is already here from a try that stopped while installing
         // (launcher closed, PC restarted...). Skip straight to installing it.
@@ -256,6 +267,7 @@ class GameManager {
       } else {
         await extractZip(zipPath, stageDir, ac.signal, installing);
       }
+      }
       onProgress({ phase: 'extract', label: 'Finishing up', percent: 100 });
 
       let exeRel = build.executable || game.executable;
@@ -271,6 +283,14 @@ class GameManager {
       if (fs.existsSync(finalDir)) await fsp.rename(finalDir, oldDir);
       await fsp.rename(stageDir, finalDir);
       await fsp.rm(oldDir, { recursive: true, force: true });
+      // Remember exactly what's installed, so the next update knows which chunks it already has.
+      if (manifest) {
+        await fsp.mkdir(path.dirname(this.savedManifestPath(id)), { recursive: true });
+        await fsp.writeFile(this.savedManifestPath(id), JSON.stringify(manifest));
+        await fsp.rm(path.join(this.tmpDir, `${id}-${buildId}-chunks`), { recursive: true, force: true }).catch(() => {});
+      } else {
+        await fsp.rm(this.savedManifestPath(id), { force: true }).catch(() => {});
+      }
 
       // New build = old shaders are stale. Wipe the caches listed in the catalog
       // so the game rebuilds them (this is the "shaders re-upload" step).
@@ -310,6 +330,7 @@ class GameManager {
     if (this.running.has(id)) throw new Error('Close the game first');
     await fsp.rm(path.join(this.gamesDir, id), { recursive: true, force: true });
     this.setInstalled(id, null);
+    await fsp.rm(this.savedManifestPath(id), { force: true }).catch(() => {});
   }
 
   // Everything installed on this PC, for the "Games on this PC" page.
@@ -399,6 +420,7 @@ class GameManager {
   }
 
   gameFolder(id) { return path.join(this.gamesDir, id); }
+  savedManifestPath(id) { return path.join(this.dataDir, 'manifests', `${id}.json`); }
 
   // ---------- settings guard ----------
   // A game can ask the launcher to keep some of its own settings fixed before every launch,
@@ -519,16 +541,18 @@ function compareVersions(a, b) {
   return 0;
 }
 
-function get(url, signal, redirects = 0) {
+function get(url, signal, redirects = 0, range = null) {
   return new Promise((resolve, reject) => {
     if (redirects > 8) return reject(new Error('Too many redirects'));
     const lib = url.startsWith('https') ? https : http;
-    const req = lib.get(url, { signal, headers: { 'User-Agent': 'HAMMS-Launcher' } }, (res) => {
+    const headers = { 'User-Agent': 'HAMMS-Launcher' };
+    if (range) headers.Range = `bytes=${range.start}-${range.end}`;
+    const req = lib.get(url, { signal, headers }, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
         res.resume();
-        return resolve(get(new URL(res.headers.location, url).toString(), signal, redirects + 1));
+        return resolve(get(new URL(res.headers.location, url).toString(), signal, redirects + 1, range));
       }
-      if (res.statusCode !== 200) {
+      if (res.statusCode !== (range ? 206 : 200)) {
         res.resume();
         return reject(new Error(`Server returned ${res.statusCode}`));
       }
@@ -626,6 +650,143 @@ async function downloadParts(build, zipPath, partBase, signal, onProgress) {
   } finally {
     await new Promise((r) => out.end(r));
   }
+}
+
+// ---------- "only download what changed" installs ----------
+// Builds the new version in stageDir from (a) chunks already on this PC in the installed game
+// and (b) the missing chunks, downloaded from the release store files with HTTP ranges.
+// Downloaded chunks are kept in cacheDir until the install succeeds, so a closed launcher or a
+// lost connection picks up where it stopped.
+async function installDelta({ manifestUrl, finalDir, stageDir, savedManifest, installed, cacheDir, signal, onProgress }) {
+  const manifest = JSON.parse((await readAll(await get(manifestUrl, signal))).toString('utf8'));
+  if (manifest.format !== 1) throw new Error('This update needs a newer launcher. Restart the launcher to update it.');
+  await fsp.mkdir(cacheDir, { recursive: true });
+
+  // 1. What chunks does this PC already have? hash -> { file, off, len }
+  const local = new Map();
+  if (fs.existsSync(finalDir)) {
+    let saved = null;
+    try { saved = JSON.parse(fs.readFileSync(savedManifest, 'utf8')); } catch {}
+    const savedOk = saved && installed && String(saved.version) === String(installed.version) &&
+      saved.files.every((f) => { try { return fs.statSync(path.join(finalDir, f.path)).size === f.size; } catch { return false; } });
+    if (savedOk) {
+      for (const f of saved.files) { let off = 0; for (const c of f.chunks) { if (!local.has(c[0])) local.set(c[0], { file: path.join(finalDir, f.path), off, len: c[1] }); off += c[1]; } }
+    } else {
+      // No record of what's installed (first update of this kind): read the installed files once.
+      const files = listFiles(finalDir);
+      const total = files.reduce((n, f) => n + fs.statSync(path.join(finalDir, f)).size, 0);
+      const track = progressTracker(); let done = 0, last = 0;
+      for (const rel of files) {
+        const file = path.join(finalDir, rel);
+        await chunkFile(file, {
+          signal,
+          onChunk: (c) => { if (!local.has(c.hash)) local.set(c.hash, { file, off: c.off, len: c.len }); },
+          onBytes: (n) => { done += n; const now = Date.now(); if (now - last > 250) { last = now; onProgress({ phase: 'extract', label: 'Checking your game files', ...track(done, total), done, total }); } },
+        });
+      }
+    }
+  }
+
+  // 2. Which chunks are missing (and not already downloaded by an earlier try)?
+  const need = new Map(); // hash -> [hash, len, store, off, clen, z]
+  for (const f of manifest.files) for (const c of f.chunks) if (!local.has(c[0]) && !need.has(c[0])) need.set(c[0], c);
+  const cached = (h) => path.join(cacheDir, h);
+  const toGet = [...need.values()].filter((c) => !fs.existsSync(cached(c[0])));
+  const dlTotal = [...need.values()].reduce((n, c) => n + c[4], 0);
+  let dlDone = dlTotal - toGet.reduce((n, c) => n + c[4], 0);
+  const dlTrack = progressTracker(); let dlLast = 0;
+  const tellDl = (force) => { const now = Date.now(); if (force || now - dlLast > 250) { dlLast = now; onProgress({ phase: 'download', ...dlTrack(dlDone, dlTotal), done: dlDone, total: dlTotal }); } };
+  tellDl(true);
+
+  // Neighbouring chunks in the same store file are fetched in one request (up to 32 MB).
+  const ranges = [];
+  const byStore = new Map();
+  for (const c of toGet) { if (!byStore.has(c[2])) byStore.set(c[2], []); byStore.get(c[2]).push(c); }
+  for (const [s, list] of byStore) {
+    list.sort((a, b) => a[3] - b[3]);
+    let r = null;
+    for (const c of list) {
+      if (r && c[3] - r.end <= 256 * 1024 && c[3] + c[4] - r.start <= 32 << 20) { r.chunks.push(c); r.end = c[3] + c[4]; }
+      else { r = { store: s, start: c[3], end: c[3] + c[4], chunks: [c] }; ranges.push(r); }
+    }
+  }
+  const fetchRange = async (r) => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const buf = await readAll(await get(manifest.stores[r.store].url, signal, 0, { start: r.start, end: r.end - 1 }));
+        if (buf.length !== r.end - r.start) throw new Error('Download was cut short');
+        for (const c of r.chunks) {
+          const piece = buf.subarray(c[3] - r.start, c[3] - r.start + c[4]);
+          const data = c[5] ? zlib.inflateRawSync(piece) : piece;
+          if (data.length !== c[1] || crypto.createHash('sha256').update(data).digest('hex').slice(0, 32) !== c[0]) throw new Error('Download was corrupted');
+          await fsp.writeFile(cached(c[0]) + '.part', piece);
+          await fsp.rename(cached(c[0]) + '.part', cached(c[0]));
+        }
+        dlDone += r.chunks.reduce((n, c) => n + c[4], 0);
+        tellDl(false);
+        return;
+      } catch (err) {
+        if (signal?.aborted) throw new Error('cancelled');
+        if (attempt >= 4) throw err;
+        await new Promise((res) => setTimeout(res, 2000 * (attempt + 1)));
+      }
+    }
+  };
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(4, ranges.length) }, async () => { while (next < ranges.length) await fetchRange(ranges[next++]); }));
+  dlDone = dlTotal; tellDl(true);
+
+  // 3. Build every file of the new version in stageDir.
+  await fsp.rm(stageDir, { recursive: true, force: true });
+  const total = manifest.files.reduce((n, f) => n + f.size, 0);
+  const track = progressTracker(); let done = 0, last = 0;
+  const fds = new Map();
+  const readLocal = async (src) => {
+    if (!fds.has(src.file)) fds.set(src.file, await fsp.open(src.file, 'r'));
+    const b = Buffer.allocUnsafe(src.len);
+    const { bytesRead } = await fds.get(src.file).read(b, 0, src.len, src.off);
+    return bytesRead === src.len ? b : null;
+  };
+  const fetchOne = async (c) => { // a local chunk turned out different: download just that one
+    const piece = await readAll(await get(manifest.stores[c[2]].url, signal, 0, { start: c[3], end: c[3] + c[4] - 1 }));
+    return c[5] ? zlib.inflateRawSync(piece) : piece;
+  };
+  try {
+    for (const f of manifest.files) {
+      const target = path.join(stageDir, ...f.path.split('/'));
+      await fsp.mkdir(path.dirname(target), { recursive: true });
+      const out = await fsp.open(target, 'w');
+      try {
+        let pos = 0, held = [], heldBytes = 0;
+        const write = async () => { if (!heldBytes) return; const b = Buffer.concat(held, heldBytes); held = []; heldBytes = 0; await out.write(b, 0, b.length, pos); pos += b.length; };
+        for (const c of f.chunks) {
+          if (signal?.aborted) throw new Error('cancelled');
+          let data = null;
+          const src = local.get(c[0]);
+          if (src) data = await readLocal(src);
+          else { const piece = await fsp.readFile(cached(c[0])); data = c[5] ? zlib.inflateRawSync(piece) : piece; }
+          if (!data || data.length !== c[1] || crypto.createHash('sha256').update(data).digest('hex').slice(0, 32) !== c[0]) {
+            data = await fetchOne(c);
+            if (data.length !== c[1] || crypto.createHash('sha256').update(data).digest('hex').slice(0, 32) !== c[0]) throw new Error('Download was corrupted. Try again.');
+          }
+          held.push(data); heldBytes += data.length; done += data.length;
+          if (heldBytes >= 8 << 20) await write();
+          const now = Date.now(); if (now - last > 250) { last = now; onProgress({ phase: 'extract', label: 'Installing', ...track(done, total), done, total }); }
+        }
+        await write();
+      } finally { await out.close(); }
+    }
+  } finally {
+    for (const fd of fds.values()) await fd.close().catch(() => {});
+  }
+  onProgress({ phase: 'extract', label: 'Installing', percent: 100, done: total, total });
+  return manifest;
+}
+
+function readAll(res) {
+  return new Promise((resolve, reject) => {
+    const parts = []; res.on('data', (d) => parts.push(d)); res.on('end', () => resolve(Buffer.concat(parts))); res.on('error', reject);
+  });
 }
 
 // Turns done/total into what the bars show: a fine-grained percent (so a 13 GB file visibly
