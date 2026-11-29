@@ -233,9 +233,10 @@ class GameManager {
         // each piece is downloaded, checked, and added to the end of the zip.
         await downloadParts(build, zipPath, path.join(this.tmpDir, `${id}-${buildId}-${build.version}`), ac.signal, onProgress);
       } else {
+        const dlTrack = progressTracker();
         const hash = await downloadFile(build.downloadUrl, zipPath, ac.signal, (done, total) => {
           total = total || build.size || 0;
-          onProgress({ phase: 'download', percent: total ? Math.min(100, Math.round((done / total) * 100)) : null, done, total });
+          onProgress({ phase: 'download', ...dlTrack(done, total), done, total });
         });
 
         if (build.sha256 && hash.toLowerCase() !== build.sha256.toLowerCase()) {
@@ -243,7 +244,8 @@ class GameManager {
         }
       }
 
-      const installing = (done, total) => onProgress({ phase: 'extract', label: 'Installing', percent: total ? Math.min(100, Math.floor((done / total) * 100)) : 0, done, total });
+      const installTrack = progressTracker();
+      const installing = (done, total) => onProgress({ phase: 'extract', label: 'Installing', ...installTrack(done, total), done, total });
       installing(0, 0);
       await fsp.rm(stageDir, { recursive: true, force: true });
       // Builds can be a .zip of the export folder, or a single .exe (Godot with the .pck embedded).
@@ -573,7 +575,8 @@ async function downloadFile(url, dest, signal, onProgress) {
 async function downloadParts(build, zipPath, partBase, signal, onProgress) {
   const total = build.parts.reduce((n, p) => n + (p.size || 0), 0) || build.size || 0;
   let before = 0;
-  const tell = (done) => onProgress({ phase: 'download', percent: total ? Math.min(100, Math.round(((before + done) / total) * 100)) : null, done: before + done, total });
+  const dlTrack = progressTracker();
+  const tell = (done) => onProgress({ phase: 'download', ...dlTrack(before + done, total), done: before + done, total });
   const files = [];
   for (let i = 0; i < build.parts.length; i++) {
     const part = build.parts[i];
@@ -603,7 +606,8 @@ async function downloadParts(build, zipPath, partBase, signal, onProgress) {
   // Joining the pieces back into one zip gets its own moving bar ("Preparing files").
   const joinTotal = files.reduce((n, f) => n + fs.statSync(f).size, 0);
   let joined = 0, lastTick = 0;
-  const joining = () => onProgress({ phase: 'extract', label: 'Preparing files', percent: joinTotal ? Math.min(100, Math.floor((joined / joinTotal) * 100)) : 0, done: joined, total: joinTotal });
+  const joinTrack = progressTracker();
+  const joining = () => onProgress({ phase: 'extract', label: 'Preparing files', ...joinTrack(joined, joinTotal), done: joined, total: joinTotal });
   joining();
   const out = fs.createWriteStream(zipPath);
   try {
@@ -622,6 +626,23 @@ async function downloadParts(build, zipPath, partBase, signal, onProgress) {
   } finally {
     await new Promise((r) => out.end(r));
   }
+}
+
+// Turns done/total into what the bars show: a fine-grained percent (so a 13 GB file visibly
+// moves instead of sitting at 0%) and a smoothed "time left" in seconds.
+function progressTracker() {
+  let lastT = 0, lastDone = 0, rate = 0;
+  return (done, total) => {
+    const now = Date.now();
+    if (lastT && now > lastT && done >= lastDone) {
+      const inst = ((done - lastDone) * 1000) / (now - lastT);
+      rate = rate ? rate * 0.85 + inst * 0.15 : inst;
+    }
+    if (!lastT || now - lastT >= 100) { lastT = now; lastDone = done; }
+    const percent = total ? Math.min(100, Math.floor((done / total) * 1000) / 10) : 0;
+    const eta = total && rate > 0 && done < total ? Math.round((total - done) / rate) : null;
+    return { percent, eta };
+  };
 }
 
 // True when zipPath already holds this build's full download. Big games: the joined zip is only
@@ -686,16 +707,22 @@ function extractZip(zipPath, destDir, signal, onProgress) {
             if (/\/$/.test(e.fileName)) { await fsp.mkdir(target, { recursive: true }); continue; }
             await fsp.mkdir(path.dirname(target), { recursive: true });
             const rs = await new Promise((res, rej) => zip.openReadStream(e, (er, s) => (er ? rej(er) : res(s))));
+            // Gather the unzipped data into 8 MB blocks before writing: far fewer, bigger writes,
+            // which is much faster on hard drives and external drives.
+            let held = [], heldBytes = 0;
             const counter = new Transform({
               transform(chunk, _enc, cb) {
                 if (signal?.aborted) return cb(new Error('cancelled'));
                 done += chunk.length;
                 const now = Date.now();
-                if (now - lastTick > 150) { lastTick = now; onProgress(done, total); }
-                cb(null, chunk);
+                if (now - lastTick > 250) { lastTick = now; onProgress(done, total); }
+                held.push(chunk); heldBytes += chunk.length;
+                if (heldBytes >= 8 << 20) { const b = Buffer.concat(held, heldBytes); held = []; heldBytes = 0; return cb(null, b); }
+                cb();
               },
+              flush(cb) { cb(null, heldBytes ? Buffer.concat(held, heldBytes) : undefined); },
             });
-            await pipeline(rs, counter, fs.createWriteStream(target));
+            await pipeline(rs, counter, fs.createWriteStream(target, { highWaterMark: 16 << 20 }));
           }
           onProgress(total, total);
           zip.close();

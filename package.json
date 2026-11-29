@@ -1,7 +1,7 @@
 {
   "name": "hamms-launcher",
   "productName": "HAMMS Studios",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "description": "Download, update and play every HAMMS Studios game.",
   "author": "HAMMS Studios",
   "main": "main.js",

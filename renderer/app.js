@@ -34,8 +34,8 @@ const buildLabel = (b) => (b === 'lite' ? 'Low Spec' : 'High');
 
 function statusLine(g) {
   const p = state.progress[g.id];
-  if (p?.phase === 'download') return p.percent != null ? `Downloading ${p.percent}%` : 'Downloading…';
-  if (p?.phase === 'extract') return `${p.label || 'Installing'} ${p.percent ?? 0}%`;
+  if (p?.phase === 'download') return p.percent != null ? `Downloading ${fmtPct(p.percent)}` : 'Downloading…';
+  if (p?.phase === 'extract') return `${p.label || 'Installing'} ${fmtPct(p.percent ?? 0)}`;
   if (p?.phase === 'prepare') return p.label || 'Optimizing shaders';
   if (g.status === 'coming-soon') return 'Coming soon';
   if (state.launcherUpdateReady || g.launcherTooOld) return 'Restart launcher to play';
@@ -50,6 +50,10 @@ function statusLine(g) {
   }[g.status] || '';
 }
 
+// "0.4%" while it's under 10 so big installs visibly move, whole numbers after that.
+const fmtPct = (p) => (p == null ? '' : p < 10 ? `${Number(p).toFixed(1)}%` : `${Math.floor(p)}%`);
+const fmtEta = (s) => (s == null ? '' : s < 60 ? 'less than a minute left' : s < 3600 ? `about ${Math.ceil(s / 60)} min left` : `about ${Math.floor(s / 3600)} hr ${Math.round((s % 3600) / 60)} min left`);
+
 // ---------- the main action button (same everywhere) ----------
 function actionButton(g, { compact = false } = {}) {
   const p = state.progress[g.id];
@@ -59,8 +63,9 @@ function actionButton(g, { compact = false } = {}) {
     const right = counted && p.total ? `${fmtBytes(p.done)} / ${fmtBytes(p.total)}` : '';
     const indet = p.percent == null || !counted;
     return `<div class="progress">
-        <div class="progress-top"><b>${esc(label)}${counted && p.percent != null ? ` ${p.percent}%` : '…'}</b><span>${esc(right)}</span></div>
+        <div class="progress-top"><b>${esc(label)}${counted && p.percent != null ? ` ${fmtPct(p.percent)}` : '…'}</b><span>${esc(right)}</span></div>
         <div class="bar ${indet ? 'indeterminate' : ''}"><div style="width:${p.percent || 0}%"></div></div>
+        ${counted && p.eta != null ? `<div class="progress-eta">${esc(fmtEta(p.eta))}${p.phase === 'extract' ? ' · keep the launcher open' : ''}</div>` : ''}
       </div>
       ${p.phase === 'download' && !compact ? '<button class="btn ghost small" data-act="cancel" style="margin-top:10px;width:100%">Cancel</button>' : ''}`;
   }
@@ -370,7 +375,7 @@ function renderChrome() {
   if (active) {
     const [id, p] = active; const g = game(id);
     chip.classList.remove('hidden');
-    chip.innerHTML = `<span>${esc(g?.title || '')}</span><span class="mini-bar"><i style="width:${p.percent || 0}%"></i></span><b>${p.phase === 'extract' ? `${esc(p.label || 'Installing')} ${p.percent ?? 0}%` : (p.percent ?? 0) + '%'}</b>`;
+    chip.innerHTML = `<span>${esc(g?.title || '')}</span><span class="mini-bar"><i style="width:${p.percent || 0}%"></i></span><b>${p.phase === 'extract' ? `${esc(p.label || 'Installing')} ${fmtPct(p.percent ?? 0)}` : fmtPct(p.percent ?? 0)}</b>`;
   } else chip.classList.add('hidden');
 }
 const shortGpu = (s) => String(s || 'Unknown graphics').replace(/^(NVIDIA|AMD|Intel\(R\))\s+/i, '').replace(/\(R\)|\(TM\)/g, '').trim().slice(0, 28);
