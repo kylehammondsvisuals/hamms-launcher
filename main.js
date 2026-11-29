@@ -62,6 +62,8 @@ async function readPcSpecs() {
   return specs;
 }
 
+let quitConfirmed = false;
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1360,
@@ -80,6 +82,17 @@ function createWindow() {
     },
   });
   win.once('ready-to-show', () => win.show());
+  // Closing mid-install throws away the work in progress, so ask first.
+  win.on('close', (e) => {
+    if (quitConfirmed || !gm || !gm.busy.size) return;
+    const titles = [...gm.busy.keys()].map((id) => gm.findGame(id)?.title || id).join(', ');
+    const choice = dialog.showMessageBoxSync(win, {
+      type: 'warning', buttons: ['Keep installing', 'Close anyway'], defaultId: 0, cancelId: 0,
+      message: `${titles} is still downloading or installing.`,
+      detail: 'If you close now, it will pick up where it left off next time you open the launcher.',
+    });
+    if (choice === 0) e.preventDefault(); else quitConfirmed = true;
+  });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
 
@@ -267,6 +280,16 @@ ipcMain.handle('open-folder', (_e, id) => shell.openPath(gm.gameFolder(id)));
 ipcMain.handle('open-link', (_e, url) => { if (/^https?:\/\//.test(url)) shell.openExternal(url); });
 ipcMain.handle('save-settings', (_e, patch) => gm.saveSettings(patch));
 ipcMain.handle('restart-to-update', () => {
+  if (gm && gm.busy.size) {
+    const titles = [...gm.busy.keys()].map((id) => gm.findGame(id)?.title || id).join(', ');
+    const choice = dialog.showMessageBoxSync(win, {
+      type: 'question', buttons: ['Wait for it to finish', 'Restart now'], defaultId: 0, cancelId: 0,
+      message: `${titles} is still downloading or installing.`,
+      detail: 'Restarting now pauses it. It will pick up where it left off after the restart.',
+    });
+    if (choice === 0) return false;
+  }
+  quitConfirmed = true;
   if (autoUpdater && launcherUpdateReady) autoUpdater.quitAndInstall();
   else { app.relaunch(); app.exit(0); }
 });

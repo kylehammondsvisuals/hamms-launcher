@@ -223,7 +223,12 @@ class GameManager {
 
     try {
       onProgress({ phase: 'download', percent: 0, total: build.size || 0 });
-      if (Array.isArray(build.parts) && build.parts.length) {
+      if (await completeDownload(build, zipPath)) {
+        // The whole download is already here from a try that stopped while installing
+        // (launcher closed, PC restarted...). Skip straight to installing it.
+        const size = fs.statSync(zipPath).size;
+        onProgress({ phase: 'download', percent: 100, done: size, total: size });
+      } else if (Array.isArray(build.parts) && build.parts.length) {
         // Big games (over GitHub's 2 GB per file) ship as numbered pieces of one zip:
         // each piece is downloaded, checked, and added to the end of the zip.
         await downloadParts(build, zipPath, path.join(this.tmpDir, `${id}-${buildId}-${build.version}`), ac.signal, onProgress);
@@ -617,6 +622,23 @@ async function downloadParts(build, zipPath, partBase, signal, onProgress) {
   } finally {
     await new Promise((r) => out.end(r));
   }
+}
+
+// True when zipPath already holds this build's full download. Big games: the joined zip is only
+// made from pieces that each passed their checksum, so the right size means it's complete.
+// Single-file builds: size must match and, when the store lists one, the checksum too.
+async function completeDownload(build, zipPath) {
+  let size;
+  try { size = fs.statSync(zipPath).size; } catch { return false; }
+  if (Array.isArray(build.parts) && build.parts.length) {
+    const total = build.parts.reduce((n, p) => n + (p.size || 0), 0);
+    return total > 0 && size === total;
+  }
+  if (!build.size || size !== build.size) return false;
+  if (!build.sha256) return true;
+  const hash = crypto.createHash('sha256');
+  for await (const chunk of fs.createReadStream(zipPath, { highWaterMark: 4 << 20 })) hash.update(chunk);
+  return hash.digest('hex').toLowerCase() === build.sha256.toLowerCase();
 }
 
 // Copies one file and reports bytes copied (used for single-.exe builds).
