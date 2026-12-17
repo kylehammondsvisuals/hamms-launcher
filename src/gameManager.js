@@ -16,7 +16,17 @@ const path = require('path');
 const crypto = require('crypto');
 const http = require('http');
 const https = require('https');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
+
+// Tell Windows to run a game on the high-performance GPU (same as Settings > Display > Graphics >
+// High performance). Without this, dual-GPU laptops often start games on the Intel chip.
+function preferHighPerformanceGpu(exe) {
+  if (process.platform !== 'win32') return;
+  try {
+    spawnSync('reg.exe', ['add', 'HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences',
+      '/v', exe, '/t', 'REG_SZ', '/d', 'GpuPreference=2;', '/f'], { windowsHide: true, timeout: 5000 });
+  } catch { /* never block a launch over this */ }
+}
 const yauzl = require('yauzl');
 const zlib = require('zlib');
 const { chunkFile, listFiles } = require('./delta');
@@ -389,6 +399,7 @@ class GameManager {
     const game = this.findGame(id);
     if (!inst?.needsPrepare || !game.prepare) return Promise.resolve({ skipped: true });
     const exe = path.join(this.gameFolder(id), inst.executable);
+    preferHighPerformanceGpu(exe);
     return new Promise((resolve) => {
       const child = spawn(exe, game.prepare.args || [], { cwd: path.dirname(exe), stdio: 'ignore', windowsHide: true });
       this.running.set(id, child);
@@ -411,6 +422,7 @@ class GameManager {
     const exe = path.join(dir, inst.executable);
     if (!fs.existsSync(exe)) throw new Error('Game files are missing. Try Repair.');
     const buildArgs = game.builds?.[inst.build]?.launchArgs || game.launchArgs || [];
+    preferHighPerformanceGpu(exe);
     const child = spawn(exe, [...buildArgs, ...extraArgs], { cwd: path.dirname(exe), detached: true, stdio: 'ignore' });
     this.running.set(id, child);
     child.on('exit', () => { this.running.delete(id); onExit(); });
