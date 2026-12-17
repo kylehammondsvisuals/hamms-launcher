@@ -27,6 +27,37 @@ function send(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
 }
 
+function cleanGpuName(name) {
+  return String(name || '')
+    .replace(/\s*\(0x[0-9a-f]+\)/ig, '')
+    .replace(/\(R\)|\(TM\)/ig, '')
+    .replace(/\s+/g, ' ')
+    .trim() || 'Unknown graphics';
+}
+
+function listWindowsGpus() {
+  const { execFile } = require('child_process');
+  const ps = 'Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name + "|" + $_.PNPDeviceID + "|" + $_.ConfigManagerErrorCode }';
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 8000, windowsHide: true }, (err, out) => {
+      if (err || !out) return resolve([]);
+      const cards = String(out).split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((l) => {
+        const [name = '', pnp = '', code = '0'] = l.split('|');
+        const ven = (/VEN_([0-9A-F]{4})/i.exec(pnp) || [])[1]?.toUpperCase() || '';
+        const working = String(code).trim() === '0';
+        const n = name.toLowerCase();
+        let dedicated = false;
+        if (ven === '10DE' || /nvidia|geforce|quadro|rtx|gtx/.test(n)) dedicated = true;
+        else if (ven === '1002' || /radeon|amd/.test(n)) dedicated = !/radeon\(tm\) graphics|radeon graphics|vega \d+ graphics|vega graphics/.test(n);
+        else if (ven === '8086' || /intel/.test(n)) dedicated = /\barc\b/.test(n);
+        if (/microsoft basic|remote display|virtual|parsec|meta virtual/.test(n)) return null;
+        return { name, dedicated: dedicated && working };
+      }).filter(Boolean);
+      resolve(cards);
+    });
+  });
+}
+
 // ---------- this PC's specs (for the Minimum / Recommended check) ----------
 async function readPcSpecs() {
   const cpus = os.cpus();
@@ -58,7 +89,21 @@ async function readPcSpecs() {
       return false;
     };
     specs.dedicatedGPU = devices.some((d) => isDedicated(d.vendorId, d.deviceString || '')) || isDedicated(-1, specs.gpu);
+    specs.gpu = cleanGpuName(specs.gpu);
   } catch {}
+  // Laptops with two GPUs run the launcher itself on the low-power chip, so Chromium reports
+  // "Intel UHD". Ask Windows for every video card and show the dedicated one when there is one.
+  if (process.platform === 'win32') {
+    try {
+      const cards = await listWindowsGpus();
+      const pick = cards.find((c) => c.dedicated) || cards[0];
+      if (pick) {
+        specs.gpu = cleanGpuName(pick.name);
+        if (cards.some((c) => c.dedicated)) specs.dedicatedGPU = true;
+        else if (specs.dedicatedGPU == null) specs.dedicatedGPU = false;
+      }
+    } catch {}
+  }
   return specs;
 }
 
